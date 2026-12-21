@@ -962,6 +962,9 @@ class Http2UpgradeHandler extends AbstractStream implements InternalHttpUpgradeH
             do {
                 synchronized (this) {
                     if (!stream.canWrite()) {
+                        // Nothing more will be written for this stream so it
+                        // must not retain a place in the backlog
+                        removeFromBackLog(stream);
                         throw new CloseNowException(
                                 sm.getString("upgradeHandler.stream.notWritable",
                                         stream.getConnectionId(), stream.getIdentifier()));
@@ -1020,7 +1023,12 @@ class Http2UpgradeHandler extends AbstractStream implements InternalHttpUpgradeH
                             synchronized (this) {
                                 tracker = backLogStreams.get(stream);
                             }
-                            if (tracker != null && tracker.getUnusedAllocation() == 0) {
+                            // A stream that can no longer write (e.g. reset by
+                            // the client) is not a connection write timeout.
+                            // The next loop iteration ends the write for that
+                            // stream without closing the connection.
+                            if (tracker != null && tracker.getUnusedAllocation() == 0 &&
+                                    stream.canWrite()) {
                                 if (log.isDebugEnabled()) {
                                     log.debug(sm.getString("upgradeHandler.noAllocation",
                                             connectionId, stream.getIdentifier()));
@@ -1092,6 +1100,30 @@ class Http2UpgradeHandler extends AbstractStream implements InternalHttpUpgradeH
      */
     protected SendfileState processSendfile(SendfileData sendfileData) {
         return SendfileState.DONE;
+    }
+
+
+    /*
+     * Removes a stream that will not write any more data (e.g. because it has
+     * been reset) from the backlog so that connection window granted later is
+     * not allocated to it.
+     */
+    synchronized void removeFromBackLog(Stream stream) {
+        BacklogTracker tracker = backLogStreams.remove(stream);
+        if (tracker == null) {
+            return;
+        }
+        // Any allocation already granted was deducted from the backlog when it
+        // was allocated. Only the part that has not been allocated remains.
+        backLogSize -= tracker.getRemainingReservation();
+        // Child streams still in the backlog receive their allocation via this
+        // stream so retain it with nothing left to allocate to itself.
+        for (AbstractStream child : stream.getChildStreams()) {
+            if (backLogStreams.containsKey(child)) {
+                backLogStreams.put(stream, new BacklogTracker());
+                break;
+            }
+        }
     }
 
 
@@ -1231,7 +1263,7 @@ class Http2UpgradeHandler extends AbstractStream implements InternalHttpUpgradeH
     }
 
 
-    private void close() {
+    void close() {
         ConnectionState previous = connectionState.getAndSet(ConnectionState.CLOSED);
         if (previous == ConnectionState.CLOSED) {
             // Already closed

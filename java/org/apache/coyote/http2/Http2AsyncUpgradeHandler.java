@@ -324,10 +324,35 @@ public class Http2AsyncUpgradeHandler extends Http2UpgradeHandler {
                 } catch (IOException e) {
                     return SendfileState.ERROR;
                 }
+            } else {
+                // Nothing will be written so there is nothing pending. Return the unused reservation.
+                releaseReservation(sendfile);
+                return SendfileState.ERROR;
             }
             return SendfileState.PENDING;
         } else {
             return SendfileState.DONE;
+        }
+    }
+
+
+    /*
+     * Returns the part of the connection window that was reserved for a sendfile operation but has not been used,
+     * typically because the stream was reset part way through. Without this, the capacity of the connection window is
+     * permanently reduced.
+     */
+    private void releaseReservation(SendfileData sendfile) {
+        // A reset stream may still be waiting in the backlog for the remainder of its reservation
+        removeFromBackLog(sendfile.stream);
+        int unused = sendfile.connectionReservation;
+        sendfile.connectionReservation = 0;
+        sendfile.streamReservation = 0;
+        if (unused > 0) {
+            try {
+                incrementWindowSize(unused);
+            } catch (Http2Exception e) {
+                closeConnection(e);
+            }
         }
     }
 
@@ -356,10 +381,17 @@ public class Http2AsyncUpgradeHandler extends Http2UpgradeHandler {
                     sendfile.connectionReservation = reserveWindowSize(sendfile.stream, sendfile.streamReservation, true);
                 }
             } catch (IOException e) {
-                failed (e, sendfile);
+                if (sendfile.stream.canWrite()) {
+                    // Not a stream level failure (e.g. interrupted).
+                    failed (e, sendfile);
+                } else {
+                    // The stream has been cancelled (reset by the client or timed out). That is a stream level
+                    // failure that does not affect the connection.
+                    releaseReservation(sendfile);
+                }
                 return;
             }
-            int frameSize = Integer.min(getMaxFrameSize(), sendfile.streamReservation);
+            int frameSize = Integer.min(getMaxFrameSize(), sendfile.connectionReservation);
             boolean finished = (frameSize == sendfile.left) && sendfile.stream.getCoyoteResponse().getTrailerFields() == null;
 
             // Need to check this now since sending end of stream will change this.
@@ -382,12 +414,22 @@ public class Http2AsyncUpgradeHandler extends Http2UpgradeHandler {
                 } catch (IOException e) {
                     failed(e, sendfile);
                 }
+            } else {
+                // The stream has been reset. Nothing more will be written so return the unused reservation.
+                releaseReservation(sendfile);
             }
         }
 
         @Override
         public void failed(Throwable t, SendfileData sendfile) {
             applicationErrorCompletion.failed(t, null);
+            /*
+             * Sendfile writes are asynchronous. The application thread has already returned so no other thread will
+             * check for the recorded error. A failed or timed out write is fatal for the connection (the timeout also
+             * removes the socket from the poller) so close it. This also resets the stream, releasing the connection
+             * slot and file descriptor.
+             */
+            close();
         }
     }
 
